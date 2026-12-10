@@ -4,7 +4,14 @@ import type { AnyColumn } from '~/column.ts';
 import { Column } from '~/column.ts';
 import { entityKind, is } from '~/entity.ts';
 import { DrizzleError } from '~/errors.ts';
-import type { MigrationConfig, MigrationMeta } from '~/migrator.ts';
+import {
+	batchMigrationStatements,
+	filterPendingMigrations,
+	getMigrationStatements,
+	type MigrationConfig,
+	migrationHashesFromRows,
+	type MigrationMeta,
+} from '~/migrator.ts';
 import {
 	type BuildRelationalQueryResult,
 	type DBQueryConfig,
@@ -952,6 +959,10 @@ export class SQLiteSyncDialect extends SQLiteDialect {
 			? '__drizzle_migrations'
 			: (config.migrationsTable ?? '__drizzle_migrations');
 
+		// Wait for a concurrent runner (another process opening the same
+		// database file) instead of failing immediately with SQLITE_BUSY.
+		session.run(sql.raw('PRAGMA busy_timeout = 60000'));
+
 		const migrationTableCreate = sql`
 			CREATE TABLE IF NOT EXISTS ${sql.identifier(migrationsTable)} (
 				id SERIAL PRIMARY KEY,
@@ -961,30 +972,41 @@ export class SQLiteSyncDialect extends SQLiteDialect {
 		`;
 		session.run(migrationTableCreate);
 
-		const dbMigrations = session.values<[number, string, string]>(
-			sql`SELECT id, hash, created_at FROM ${sql.identifier(migrationsTable)} ORDER BY created_at DESC LIMIT 1`,
-		);
-
-		const lastDbMigration = dbMigrations[0] ?? undefined;
-		session.run(sql`BEGIN`);
+		// `BEGIN IMMEDIATE` acquires the write lock up front, which serializes
+		// multiple processes starting at the same time: the second runner
+		// blocks on the lock, then reads the journal after the leader commits
+		// and finds every migration already applied.
+		session.run(sql.raw('BEGIN IMMEDIATE'));
 
 		try {
-			for (const migration of migrations) {
-				if (
-					!lastDbMigration
-					|| Number(lastDbMigration[2])! < migration.folderMillis
-				) {
-					for (const stmt of migration.sql) {
+			const dbMigrations = session.values<[string]>(
+				sql`SELECT hash FROM ${sql.identifier(migrationsTable)}`,
+			);
+			const appliedHashes = migrationHashesFromRows(
+				dbMigrations.map((row) => ({ hash: row[0] })),
+			);
+
+			const pendingMigrations = filterPendingMigrations(migrations, appliedHashes);
+			for (const migration of pendingMigrations) {
+				const statements = getMigrationStatements(migration);
+				const nativeExec = (session as unknown as { client?: { exec?: (query: string) => void } }).client?.exec;
+				if (typeof nativeExec === 'function') {
+					for (const batch of batchMigrationStatements(statements)) {
+						nativeExec.call((session as unknown as { client: { exec: (query: string) => void } }).client, batch);
+					}
+				} else {
+					for (const stmt of statements) {
 						session.run(sql.raw(stmt));
 					}
-					session.run(
-						sql`INSERT INTO ${
-							sql.identifier(
-								migrationsTable,
-							)
-						} ("hash", "created_at") VALUES(${migration.hash}, ${migration.folderMillis})`,
-					);
 				}
+				session.run(
+					sql`INSERT INTO ${
+						sql.identifier(
+							migrationsTable,
+						)
+					} ("hash", "created_at") VALUES(${migration.hash}, ${migration.folderMillis})`,
+				);
+				appliedHashes.add(migration.hash);
 			}
 
 			session.run(sql`COMMIT`);
@@ -1018,29 +1040,29 @@ export class SQLiteAsyncDialect extends SQLiteDialect {
 		`;
 		await session.run(migrationTableCreate);
 
-		const dbMigrations = await session.values<[number, string, string]>(
-			sql`SELECT id, hash, created_at FROM ${sql.identifier(migrationsTable)} ORDER BY created_at DESC LIMIT 1`,
-		);
-
-		const lastDbMigration = dbMigrations[0] ?? undefined;
-
 		await session.transaction(async (tx) => {
-			for (const migration of migrations) {
-				if (
-					!lastDbMigration
-					|| Number(lastDbMigration[2])! < migration.folderMillis
-				) {
-					for (const stmt of migration.sql) {
-						await tx.run(sql.raw(stmt));
-					}
-					await tx.run(
-						sql`INSERT INTO ${
-							sql.identifier(
-								migrationsTable,
-							)
-						} ("hash", "created_at") VALUES(${migration.hash}, ${migration.folderMillis})`,
-					);
+			// Read the journal inside the transaction so the applied set is
+			// consistent with the lock/serialization point.
+			const dbMigrations = await tx.values<[string]>(
+				sql`SELECT hash FROM ${sql.identifier(migrationsTable)}`,
+			);
+			const appliedHashes = migrationHashesFromRows(
+				dbMigrations.map((row) => ({ hash: row[0] })),
+			);
+
+			const pendingMigrations = filterPendingMigrations(migrations, appliedHashes);
+			for (const migration of pendingMigrations) {
+				for (const stmt of getMigrationStatements(migration)) {
+					await tx.run(sql.raw(stmt));
 				}
+				await tx.run(
+					sql`INSERT INTO ${
+						sql.identifier(
+							migrationsTable,
+						)
+					} ("hash", "created_at") VALUES(${migration.hash}, ${migration.folderMillis})`,
+				);
+				appliedHashes.add(migration.hash);
 			}
 		});
 	}

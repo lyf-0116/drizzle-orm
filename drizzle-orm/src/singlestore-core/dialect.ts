@@ -3,7 +3,14 @@ import { CasingCache } from '~/casing.ts';
 import { Column } from '~/column.ts';
 import { entityKind, is } from '~/entity.ts';
 import { DrizzleError } from '~/errors.ts';
-import type { MigrationConfig, MigrationMeta } from '~/migrator.ts';
+import {
+	filterPendingMigrations,
+	getMigrationStatements,
+	type MigrationConfig,
+	migrationHashesFromRows,
+	type MigrationMeta,
+	normalizeQueryRows,
+} from '~/migrator.ts';
 import {
 	type BuildRelationalQueryResult,
 	type DBQueryConfig,
@@ -65,33 +72,27 @@ export class SingleStoreDialect {
 		`;
 		await session.execute(migrationTableCreate);
 
-		const dbMigrations = await session.all<{
-			id: number;
-			hash: string;
-			created_at: string;
-		}>(
-			sql`select id, hash, created_at from ${sql.identifier(migrationsTable)} order by created_at desc limit 1`,
-		);
-
-		const lastDbMigration = dbMigrations[0];
-
 		await session.transaction(async (tx) => {
-			for (const migration of migrations) {
-				if (
-					!lastDbMigration
-					|| Number(lastDbMigration.created_at) < migration.folderMillis
-				) {
-					for (const stmt of migration.sql) {
-						await tx.execute(sql.raw(stmt));
-					}
-					await tx.execute(
-						sql`insert into ${
-							sql.identifier(
-								migrationsTable,
-							)
-						} (\`hash\`, \`created_at\`) values(${migration.hash}, ${migration.folderMillis})`,
-					);
+			const historyResult = await tx.execute(
+				sql`select hash from ${sql.identifier(migrationsTable)}`,
+			);
+			const appliedHashes = migrationHashesFromRows(
+				normalizeQueryRows<{ hash: string }>(historyResult),
+			);
+
+			const pendingMigrations = filterPendingMigrations(migrations, appliedHashes);
+			for (const migration of pendingMigrations) {
+				for (const stmt of getMigrationStatements(migration)) {
+					await tx.execute(sql.raw(stmt));
 				}
+				await tx.execute(
+					sql`insert into ${
+						sql.identifier(
+							migrationsTable,
+						)
+					} (\`hash\`, \`created_at\`) values(${migration.hash}, ${migration.folderMillis})`,
+				);
+				appliedHashes.add(migration.hash);
 			}
 		});
 	}

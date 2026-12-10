@@ -3,7 +3,15 @@ import { CasingCache } from '~/casing.ts';
 import { Column } from '~/column.ts';
 import { entityKind, is } from '~/entity.ts';
 import { DrizzleError } from '~/errors.ts';
-import type { MigrationConfig, MigrationMeta } from '~/migrator.ts';
+import {
+	batchMigrationStatements,
+	filterPendingMigrations,
+	getMigrationStatements,
+	type MigrationConfig,
+	migrationHashesFromRows,
+	type MigrationMeta,
+	normalizeQueryRows,
+} from '~/migrator.ts';
 import {
 	PgColumn,
 	PgDate,
@@ -85,28 +93,40 @@ export class PgDialect {
 		await session.execute(sql`CREATE SCHEMA IF NOT EXISTS ${sql.identifier(migrationsSchema)}`);
 		await session.execute(migrationTableCreate);
 
-		const dbMigrations = await session.all<{ id: number; hash: string; created_at: string }>(
-			sql`select id, hash, created_at from ${sql.identifier(migrationsSchema)}.${
-				sql.identifier(migrationsTable)
-			} order by created_at desc limit 1`,
-		);
-
-		const lastDbMigration = dbMigrations[0];
 		await session.transaction(async (tx) => {
-			for await (const migration of migrations) {
-				if (
-					!lastDbMigration
-					|| Number(lastDbMigration.created_at) < migration.folderMillis
-				) {
-					for (const stmt of migration.sql) {
-						await tx.execute(sql.raw(stmt));
-					}
-					await tx.execute(
-						sql`insert into ${sql.identifier(migrationsSchema)}.${
-							sql.identifier(migrationsTable)
-						} ("hash", "created_at") values(${migration.hash}, ${migration.folderMillis})`,
-					);
+			// Cross-instance mutex. `pg_advisory_xact_lock` is scoped to the
+			// surrounding transaction and released automatically on commit or
+			// rollback, so concurrent startup of multiple application instances
+			// serializes here: exactly one runner applies the pending migrations,
+			// the rest block until it commits and then see every migration as
+			// already applied.
+			await tx.execute(
+				sql`SELECT pg_advisory_xact_lock(hashtext(${`${migrationsSchema}.${migrationsTable}`}))`,
+			);
+
+			const historyResult = await tx.execute(
+				sql`SELECT hash FROM ${sql.identifier(migrationsSchema)}.${sql.identifier(migrationsTable)}`,
+			);
+			const appliedHashes = migrationHashesFromRows(
+				normalizeQueryRows<{ hash: string }>(historyResult),
+			);
+
+			// The whole run lives in one transaction: PostgreSQL rolls DDL and
+			// DML back together, so a failure in any statement leaves the
+			// database exactly as it was before `migrate()` (including indexes
+			// and constraints dropped by the failed migration).
+			const pendingMigrations = filterPendingMigrations(migrations, appliedHashes);
+			for (const migration of pendingMigrations) {
+				const batches = batchMigrationStatements(getMigrationStatements(migration));
+				for (const batch of batches) {
+					await tx.execute(sql.raw(batch));
 				}
+				await tx.execute(
+					sql`insert into ${sql.identifier(migrationsSchema)}.${
+						sql.identifier(migrationsTable)
+					} ("hash", "created_at") values(${migration.hash}, ${migration.folderMillis})`,
+				);
+				appliedHashes.add(migration.hash);
 			}
 		});
 	}

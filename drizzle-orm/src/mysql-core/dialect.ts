@@ -3,7 +3,15 @@ import { CasingCache } from '~/casing.ts';
 import { Column } from '~/column.ts';
 import { entityKind, is } from '~/entity.ts';
 import { DrizzleError } from '~/errors.ts';
-import type { MigrationConfig, MigrationMeta } from '~/migrator.ts';
+import {
+	filterPendingMigrations,
+	getMigrationStatements,
+	type MigrationConfig,
+	migrationHashesFromRows,
+	type MigrationMeta,
+	migrationNamedLockName,
+	normalizeQueryRows,
+} from '~/migrator.ts';
 import {
 	type BuildRelationalQueryResult,
 	type DBQueryConfig,
@@ -66,23 +74,24 @@ export class MySqlDialect {
 		`;
 		await session.execute(migrationTableCreate);
 
-		const dbMigrations = await session.all<{
-			id: number;
-			hash: string;
-			created_at: string;
-		}>(
-			sql`select id, hash, created_at from ${sql.identifier(migrationsTable)} order by created_at desc limit 1`,
-		);
-
-		const lastDbMigration = dbMigrations[0];
-
 		await session.transaction(async (tx) => {
-			for (const migration of migrations) {
-				if (
-					!lastDbMigration
-					|| Number(lastDbMigration.created_at) < migration.folderMillis
-				) {
-					for (const stmt of migration.sql) {
+			// Cross-instance mutex via a named advisory lock. The lock is
+			// bound to the pinned transaction connection and released in
+			// `finally`, so concurrent instances serialize and only one runs
+			// the pending migrations.
+			const lockName = migrationNamedLockName(migrationsTable);
+			await tx.execute(sql`select get_lock(${lockName}, -1)`);
+			try {
+				const historyResult = await tx.execute(
+					sql`select hash from ${sql.identifier(migrationsTable)}`,
+				);
+				const appliedHashes = migrationHashesFromRows(
+					normalizeQueryRows<{ hash: string }>(historyResult),
+				);
+
+				const pendingMigrations = filterPendingMigrations(migrations, appliedHashes);
+				for (const migration of pendingMigrations) {
+					for (const stmt of getMigrationStatements(migration)) {
 						await tx.execute(sql.raw(stmt));
 					}
 					await tx.execute(
@@ -92,7 +101,14 @@ export class MySqlDialect {
 							)
 						} (\`hash\`, \`created_at\`) values(${migration.hash}, ${migration.folderMillis})`,
 					);
+					appliedHashes.add(migration.hash);
 				}
+			} finally {
+				await tx.execute(sql`select release_lock(${lockName})`).catch(() => {
+					// The connection may already be broken after a failed
+					// migration; the server releases the named lock when the
+					// session closes.
+				});
 			}
 		});
 	}
